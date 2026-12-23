@@ -1,7 +1,7 @@
 requests>=2.28
 Pillow>=9
 # Optional: reads the ORP chart's top y-axis label, which breaks a 10/20
-# gridline-step tie and anchors the chart when Chemistry.aspx is unreadable.
+# gridline-step tie.
 # Also needs the system 'tesseract' binary (apt install tesseract-ocr /
 # brew install tesseract).
 pytesseract>=0.3

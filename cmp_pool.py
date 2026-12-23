@@ -73,10 +73,10 @@ DEFAULT_CONFIG = {
     # (phMeasureLBL / orpMeasureLBL), so no extraction regexes are configurable.
     # --- ORP chart calibration ----------------------------------------------
     # The chart is anchored on the set point from Chemistry.aspx and scaled by
-    # its gridlines; these only matter when that is not enough.
+    # its gridlines. tesseract (optional) reads the top axis label to settle an
+    # ambiguous 10/20 step; failing that, orp_units_per_gridline is used.
     "tesseract_cmd": None,            # path to tesseract; None => auto-detect
-    "orp_units_per_gridline": 10,     # used when the step (10/20) is ambiguous
-    "orp_setpoint": 690,              # used when Chemistry.aspx is unreadable
+    "orp_units_per_gridline": 10,
 
     # --- output --------------------------------------------------------------
     # Write the JSON into your Apache doc root so HA can fetch it over HTTP.
@@ -404,9 +404,7 @@ def orp_from_pixels(png_bytes, cfg):
     """Latest ORP off the chart, as (value, meta).
 
     Positions are measured in gridlines (fractional), anchored on the set point
-    from Chemistry.aspx: ORP = set point - (gridlines below it) * step. Without
-    that set point the OCR'd top label anchors gridline 0, then the configured
-    orp_setpoint anchors the orange line."""
+    from Chemistry.aspx: ORP = set point - (gridlines below it) * step."""
     if not HAVE_PIL:
         return None, {"error": "Pillow not installed"}
     im = Image.open(io.BytesIO(png_bytes)).convert("RGB")
@@ -434,33 +432,20 @@ def orp_from_pixels(png_bytes, cfg):
     f_sp = (index(statistics.median(orange[x][0] for x in sorted(orange)[-12:]))
             if orange else None)
 
-    top_label = _ocr_top_label(im, y0, cfg)
     meta = {"px_per_gridline": round(s, 3)}
+    sp = cfg.get("_orp_setpoint")
+    if sp is None:
+        return None, dict(meta, error="no ORP set point from Chemistry.aspx")
+    if f_sp is None:
+        return None, dict(meta, error="no set point line on the chart")
+
+    top_label = _ocr_top_label(im, y0, cfg)
     if top_label is not None:
         meta["top_label"] = top_label
-
-    anchor = None
-    if f_sp is not None:
-        if cfg.get("_orp_setpoint") is not None:
-            anchor = ("setpoint_gridlines", cfg["_orp_setpoint"])
-        elif top_label is None and cfg.get("orp_setpoint") is not None:
-            anchor = ("config_setpoint", cfg["orp_setpoint"])
-
-    if anchor is not None:
-        source, sp = anchor
-        step, how = _units_per_gridline(sp, f_sp, k_last, top_label, cfg)
-        top = sp + f_sp * step
-    elif top_label is not None:
-        source, top = "top_label", top_label
-        step, how = int(cfg["orp_units_per_gridline"]), "config"
-        if f_sp is not None:
-            meta["setpoint"] = int(round((top - f_sp * step) / 5.0) * 5)
-    else:
-        return None, dict(meta, error="no calibration anchor (no set point "
-                                      "line, set point or readable top label)")
-
-    meta.update(source=source, units_per_gridline=step, step_source=how,
-                top=round(top, 1))
+    step, how = _units_per_gridline(sp, f_sp, k_last, top_label, cfg)
+    top = sp + f_sp * step
+    meta.update(source="setpoint_gridlines", units_per_gridline=step,
+                step_source=how, top=round(top, 1))
     return int(round(top - f_orp * step)), meta
 
 
@@ -504,8 +489,6 @@ def scrape_once(cfg, debug=False):
         orp, orp_meta = orp_from_pixels(png, cfg)
     else:
         orp_meta = {"error": "no ORP chart on page (pump off / not selected?)"}
-    if setpoint is None:
-        setpoint = orp_meta.get("setpoint", cfg.get("orp_setpoint"))
 
     ph = to_number(chem.get("ph"), float)
     if ph is None:

@@ -75,12 +75,11 @@ leaves only one possibility (`orp_meta.step_source == "geometry"`). Otherwise
 the OCR'd top axis label decides (`"top_label"`), and failing that
 `orp_units_per_gridline` (`"config"`).
 
-If Chemistry.aspx cannot be read, the OCR'd top label anchors the top gridline
-(`source == "top_label"`, and `orp_meta.setpoint` is then the set point read
-off the chart), or else the configured `orp_setpoint` anchors the orange line
-(`source == "config_setpoint"`).
+The set point always comes from Chemistry.aspx. If that page cannot be read,
+`orp` is `null` and `orp_meta.error` says why.
 
-tesseract is optional: it is only used to read the top label. Install it with
+tesseract is optional: it is only used to read the top label, and a read is
+accepted only if it matches one of the two possible steps. Install it with
 `apt install tesseract-ocr` (Debian/Ubuntu) or `brew install tesseract`
 (macOS), plus `pip install pytesseract`.
 
@@ -251,9 +250,8 @@ the live API.
 - `ph`, `orp_status`, `orp_setpoint`, `chlorine_setpoint` and `system_status`
   are read verbatim from Chemistry.aspx (exact). `orp` is the chart
   pixel-scrape (approx ±3).
-- `chem_error` is non-null when Chemistry.aspx could not be read; `orp_setpoint`
-  then falls back to `orp_meta.setpoint` (the chart, when anchored on the top
-  label) or the configured value, and `ph` to the dashboard.
+- `chem_error` is non-null when Chemistry.aspx could not be read; `orp` and
+  `orp_setpoint` are then `null`, and `ph` falls back to the dashboard.
 - `orp_meta`: `source` is the calibration anchor, `units_per_gridline` and
   `step_source` the axis step and how it was chosen, `top` the value of the top
   gridline, `top_label` the OCR'd top label when tesseract is available (see
