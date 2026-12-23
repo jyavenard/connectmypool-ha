@@ -59,26 +59,30 @@ page). Only the ORP *number* is a pixel-scrape of the chart (~±3): the site
 shows ORP as a status word, never as an mV figure in text.
 
 ### ORP chart calibration (scale-independent)
-The ORP chart's y-axis auto-rescales, so nothing is hard-wired. Calibration
-order:
+The ORP chart's y-axis auto-rescales, so nothing is hard-wired. The scraper
+fits the chart's horizontal gridlines, then measures how many gridlines
+(fractionally) the latest point of the blue line sits below the orange set
+point line. With the exact set point from Chemistry.aspx:
 
-1. **Primary — OCR the y-axis labels** (needs the `tesseract` binary +
-   `pytesseract`). The scraper reads the printed axis numbers directly, so it
-   works at any scale. `orp_meta.source == "ocr_axis"`.
-   - Install: `apt install tesseract-ocr` (Debian/Ubuntu) or
-     `brew install tesseract` (macOS), plus `pip install pytesseract`.
-2. **Fallback — fixed anchor** (`orp_meta.source == "gridline_fallback"`), used
-   only if tesseract is missing. It maps pixels via `orp_units_per_gridline`
-   and anchors the orange set-point line to the exact value read from
-   Chemistry.aspx. `orp_units_per_gridline` is the one number it cannot derive:
-   the axis switches between 10 and 20 units per gridline as it rescales, and
-   getting it wrong skews ORP by tens of mV. **Install tesseract** rather than
-   rely on this path.
+    ORP = set point - gridlines below it x units per gridline
 
-`orp_meta.setpoint` is the set point as read off the chart. It is a cross-check
-on the calibration, not the reported value — `orp_setpoint` comes from
-Chemistry.aspx and only falls back to the chart if that page fails
-(`chem_error` is then non-null).
+`orp_meta.source == "setpoint_gridlines"`. The set point does not have to sit
+on a gridline (e.g. 725 with gridlines every 10).
+
+The axis uses 10 or 20 units per gridline. Gridlines fall on multiples of the
+step and the axis never goes below 0, so the set point's position usually
+leaves only one possibility (`orp_meta.step_source == "geometry"`). Otherwise
+the OCR'd top axis label decides (`"top_label"`), and failing that
+`orp_units_per_gridline` (`"config"`).
+
+If Chemistry.aspx cannot be read, the OCR'd top label anchors the top gridline
+(`source == "top_label"`, and `orp_meta.setpoint` is then the set point read
+off the chart), or else the configured `orp_setpoint` anchors the orange line
+(`source == "config_setpoint"`).
+
+tesseract is optional: it is only used to read the top label. Install it with
+`apt install tesseract-ocr` (Debian/Ubuntu) or `brew install tesseract`
+(macOS), plus `pip install pytesseract`.
 
 Check `orp_meta.source` in the output to see which path ran. If drift appears,
 inspect `/tmp/cmp_debug/orp_chart.png`.
@@ -237,7 +241,7 @@ the live API.
     {"date": "Sep 19 2026 14:34", "description": "pH has been outside set point by over 0.4 for more than 2 hours"}
   ],
   "last_warning": "pH has been outside set point by over 0.4 for more than 2 hours",
-  "orp_meta": {"source": "ocr_axis", "labels": 9, "px_per_unit": 0.46, "setpoint": 800},
+  "orp_meta": {"px_per_gridline": 9.2, "source": "setpoint_gridlines", "units_per_gridline": 20, "step_source": "geometry", "top": 840.0},
   "chem_error": null,
   "has_data": true,
   "ts": 1789825713,
@@ -248,12 +252,12 @@ the live API.
   are read verbatim from Chemistry.aspx (exact). `orp` is the chart
   pixel-scrape (approx ±3).
 - `chem_error` is non-null when Chemistry.aspx could not be read; `orp_setpoint`
-  then falls back to `orp_meta.setpoint` (the chart) and `ph` to the dashboard.
-- `orp_meta.source`: `ocr_axis` = calibrated from the OCR'd y-axis labels
-  (scale-independent); `gridline_fallback` = OCR unavailable, mapped pixels with
-  the configured `orp_units_per_gridline`.
-- `orp_meta.setpoint` is the set point read off the orange line — a sanity check
-  on the calibration; it should match `orp_setpoint`.
+  then falls back to `orp_meta.setpoint` (the chart, when anchored on the top
+  label) or the configured value, and `ph` to the dashboard.
+- `orp_meta`: `source` is the calibration anchor, `units_per_gridline` and
+  `step_source` the axis step and how it was chosen, `top` the value of the top
+  gridline, `top_label` the OCR'd top label when tesseract is available (see
+  [ORP chart calibration](#orp-chart-calibration-scale-independent)).
 - `has_data` is false only when the chart is empty (no pump run in the last
   24h). The `availability` templates above make HA hold the last reading instead
   of showing "unknown".

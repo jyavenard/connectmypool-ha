@@ -1,7 +1,7 @@
 requests>=2.28
 Pillow>=9
-# Optional but recommended: enables reading the ORP chart's y-axis labels so the
-# calibration is scale-independent. Also needs the system 'tesseract' binary
-# (e.g. apt install tesseract-ocr / brew install tesseract). Without it, the
-# scraper falls back to fixed orp_setpoint/orp_axis_top config values.
+# Optional: reads the ORP chart's top y-axis label, which breaks a 10/20
+# gridline-step tie and anchors the chart when Chemistry.aspx is unreadable.
+# Also needs the system 'tesseract' binary (apt install tesseract-ocr /
+# brew install tesseract).
 pytesseract>=0.3

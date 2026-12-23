@@ -30,8 +30,8 @@ Flow (validated live):
   Values:
     * pH, ORP set point, chlorine set point -> exact, from Chemistry.aspx
     * ORP status ("OK") -> exact; the site never publishes ORP in mV as text
-    * ORP in mV -> pixel analysis of the ORP chart image (~+/-3), calibrated by
-                   OCR of the chart's own y-axis labels
+    * ORP in mV -> pixel analysis of the ORP chart image (~+/-3): its distance
+                   below the orange set point line, counted in gridlines
 
 Run it on your OWN network. NB: every postback must target the exact form-action
 URL (query string included) or ASP.NET rejects it with "viewstate MAC failed".
@@ -56,8 +56,8 @@ except ImportError:
     HAVE_PIL = False
 
 try:
-    import pytesseract          # optional: enables reading the chart's y-axis
-    HAVE_TESS = True            # labels for scale-independent ORP calibration
+    import pytesseract          # optional: reads the chart's top y-axis label
+    HAVE_TESS = True
 except ImportError:
     HAVE_TESS = False
 
@@ -72,15 +72,11 @@ DEFAULT_CONFIG = {
     # pH and ORP status are read verbatim from fixed dashboard spans
     # (phMeasureLBL / orpMeasureLBL), so no extraction regexes are configurable.
     # --- ORP chart calibration ----------------------------------------------
-    # PRIMARY: OCR the chart's printed y-axis labels (needs tesseract). This is
-    # scale-independent -- it survives the axis auto-rescaling and setpoint
-    # changes, because it reads the actual numbers off the image.
+    # The chart is anchored on the set point from Chemistry.aspx and scaled by
+    # its gridlines; these only matter when that is not enough.
     "tesseract_cmd": None,            # path to tesseract; None => auto-detect
-    # FALLBACK (used only if OCR is unavailable/fails): map pixels using a fixed
-    # gridline step and a known anchor. Update these if your axis rescales.
-    "orp_units_per_gridline": 10,     # ORP units between horizontal gridlines
-    "orp_setpoint": 690,              # value of the orange Set Point line
-    "orp_axis_top": 710,              # value of the top gridline
+    "orp_units_per_gridline": 10,     # used when the step (10/20) is ambiguous
+    "orp_setpoint": 690,              # used when Chemistry.aspx is unreadable
 
     # --- output --------------------------------------------------------------
     # Write the JSON into your Apache doc root so HA can fetch it over HTTP.
@@ -275,83 +271,125 @@ def find_orp_chart_url(html, base_url):
 
 
 # --------------------------------------------------------------------------- #
-# Chart pixel analysis (fallback for numeric ORP)
+# Chart pixel analysis
 # --------------------------------------------------------------------------- #
-def _is_blue(r, g, b):
-    return b > 150 and b > r + 25 and g >= r and (b - g) > 10 and r < 170
+# Colour strength of a pixel, independent of the white/grey background behind
+# it (both have r == b), so anti-aliased pale pixels count proportionally.
+def _orange_weight(r, g, b):
+    return max(0, r - b) / 187.0
 
 
-def _is_orange(r, g, b):
-    return r > 200 and 120 < g < 200 and b < 110
+def _blue_weight(r, g, b):
+    return max(0, b - r) / 175.0
 
 
-def _is_grid(r, g, b):
-    return abs(r - g) < 12 and abs(g - b) < 12 and 200 < r < 240
+def _gridlines(px, W, H):
+    """Fit the horizontal gridlines as row = y0 + s*k (k = 0 is the top line).
+    Returns (y0, s, k_last), or None if fewer than 4 lines are found.
+
+    Lines are numbered by their gap to the previous one, so a line hidden under
+    the set point line just skips an index. The longest evenly spaced chain is
+    kept, which discards the image border."""
+    x_lo, x_hi = int(W * 0.15), int(W * 0.9)
+    need = (x_hi - x_lo) * 0.4
+    groups = []
+    for y in range(H):
+        grey = 0
+        for x in range(x_lo, x_hi):
+            r, g, b = px[x, y]
+            if 190 < r < 235 and abs(r - g) < 12 and abs(g - b) < 12:
+                grey += 1
+        if grey >= need:
+            if groups and y - groups[-1][-1] == 1:
+                groups[-1].append(y)
+            else:
+                groups.append([y])
+    ys = [sum(g) / len(g) for g in groups]
+    if len(ys) < 4:
+        return None
+    s0 = statistics.median(b - a for a, b in zip(ys, ys[1:]))
+
+    chains, cur = [], [(ys[0], 0)]
+    for a, b in zip(ys, ys[1:]):
+        if b - a > 3.5 * s0:
+            chains.append(cur)
+            cur = [(b, 0)]
+        else:
+            cur.append((b, cur[-1][1] + max(1, round((b - a) / s0))))
+    chains.append(cur)
+    best = max(chains, key=len)
+    if len(best) < 4:
+        return None
+
+    n = len(best)
+    mk = sum(k for _, k in best) / n
+    my = sum(y for y, _ in best) / n
+    s = (sum((k - mk) * (y - my) for y, k in best)
+         / sum((k - mk) ** 2 for _, k in best))
+    return my - s * mk, s, best[-1][1]
 
 
-def _ocr_axis_value_fn(im, cfg):
-    """OCR the chart's printed y-axis labels and return (value_fn, meta) mapping
-    a pixel row -> ORP value. Scale-independent: reads the real numbers, so it
-    survives axis auto-rescaling and setpoint changes. Returns (None, meta) if
-    tesseract is unavailable or the labels can't be read reliably.
+def _line_rows(px, W, y_lo, y_hi, weight, max_span=None):
+    """{x: (centroid row, mass)} of a coloured line, per column. Columns taller
+    than max_span (the vertical strokes of a step) are skipped."""
+    cols = {}
+    for x in range(int(W * 0.13), W):
+        cells = []
+        for y in range(y_lo, y_hi + 1):
+            w = weight(*px[x, y])
+            if w >= 0.15:
+                cells.append((y, w))
+        if not cells:
+            continue
+        if max_span is not None and cells[-1][0] - cells[0][0] > max_span:
+            continue
+        mass = sum(w for _, w in cells)
+        cols[x] = (sum(y * w for y, w in cells) / mass, mass)
+    return cols
 
-    The labels are a regular arithmetic sequence of decades (e.g. 600..700).
-    OCR of the small font is noisy -- it drops trailing zeros ("700"->"70") or
-    misreads them ("700"->"701") -- so we recover 2-digit reads (x10), snap
-    everything to the nearest 10, then fit a robust Theil-Sen line and reject
-    outliers. That tolerates several bad reads."""
+
+def _units_per_gridline(setpoint, f_sp, k_last, top_label, cfg):
+    """ORP units between gridlines (10 or 20), as (units, how it was decided).
+
+    Gridlines sit on multiples of the step and the axis does not go below 0, so
+    usually only one step fits the set point's position. The OCR'd top label
+    breaks a tie; failing that, orp_units_per_gridline is used."""
+    fits = []
+    for c in (10, 20):
+        top = setpoint + f_sp * c
+        if abs(top / c - round(top / c)) <= 0.2 and top - k_last * c >= -c:
+            fits.append(c)
+    if len(fits) == 1:
+        return fits[0], "geometry"
+    if top_label is not None:
+        match = [c for c in (fits or (10, 20))
+                 if abs(top_label - (setpoint + f_sp * c)) <= c / 2.0]
+        if len(match) == 1:
+            return match[0], "top_label"
+    return int(cfg["orp_units_per_gridline"]), "config"
+
+
+def _ocr_top_label(im, y_top, cfg):
+    """Value of the topmost y-axis label, or None. Labels below the top one
+    overlap each other, so this is the only one read."""
     if not HAVE_TESS:
-        return None, {"ocr": "pytesseract not installed"}
+        return None
     cmd = cfg.get("tesseract_cmd") or _which_tesseract()
     if not cmd:
-        return None, {"ocr": "tesseract binary not found"}
+        return None
     pytesseract.pytesseract.tesseract_cmd = cmd
-    W, H = im.size
-    y0 = int(H * 0.085)
-    strip = im.crop((0, y0, int(W * 0.10), int(H * 0.88)))
-    strip = strip.resize((strip.width * 6, strip.height * 6), Image.LANCZOS)
+    W, _ = im.size
+    crop = im.crop((0, max(0, int(y_top) - 6), int(W * 0.085), int(y_top) + 5))
+    crop = crop.resize((crop.width * 6, crop.height * 6), Image.LANCZOS)
     try:
-        dd = pytesseract.image_to_data(
-            strip, config="--psm 6 -c tessedit_char_whitelist=0123456789",
-            output_type=pytesseract.Output.DICT)
-    except Exception as e:                                    # noqa: BLE001
-        return None, {"ocr": "tesseract error: %s" % e}
-
-    pts = []
-    for i, t in enumerate(dd["text"]):
-        t = t.strip()
-        if not t.isdigit():
-            continue
-        v = int(t)
-        if len(t) == 2:            # trailing zero dropped by OCR ("70" -> 700)
-            v *= 10
-        if len(t) > 3 or not (300 <= v <= 1000):
-            continue
-        v = round(v / 10.0) * 10   # labels are decades
-        yc = y0 + (dd["top"][i] + dd["height"][i] / 2.0) / 6.0
-        pts.append((v, yc))
-    if len(pts) < 4:
-        return None, {"ocr": "read %d axis labels" % len(pts)}
-
-    def theil_sen(points):
-        sl = [(points[a][0] - points[b][0]) / (points[a][1] - points[b][1])
-              for a in range(len(points)) for b in range(a + 1, len(points))
-              if points[a][1] != points[b][1]]
-        B = statistics.median(sl)                    # ORP units per pixel (<0)
-        A = statistics.median(v - B * y for v, y in points)
-        return A, B
-
-    A, B = theil_sen(pts)
-    inl = [(v, y) for v, y in pts if abs(v - (A + B * y)) <= 7]  # reject misreads
-    if len(inl) < 4:
-        return None, {"ocr": "only %d consistent labels" % len(inl)}
-    A, B = theil_sen(inl)
-    if not (0.1 <= -B <= 5.0):     # sanity: plausible px<->value slope
-        return None, {"ocr": "implausible axis slope %.3f" % B}
-    ys = [y for _, y in inl]
-    meta = {"source": "ocr_axis", "labels": len(inl), "px_per_unit": round(-1.0 / B, 3),
-            "y_lo": min(ys), "y_hi": max(ys)}   # plot bounds = label extent
-    return (lambda y: A + B * y), meta
+        t = pytesseract.image_to_string(
+            crop, config="--psm 7 -c tessedit_char_whitelist=0123456789").strip()
+    except Exception:                                         # noqa: BLE001
+        return None
+    if not t.isdigit() or len(t) not in (2, 3):
+        return None
+    v = int(t) * (10 if len(t) == 2 else 1)   # OCR often drops the trailing 0
+    return v if 100 <= v <= 1200 else None
 
 
 def _which_tesseract():
@@ -362,118 +400,68 @@ def _which_tesseract():
                                  "/usr/bin/tesseract") if os.path.exists(p)), None))
 
 
-def _blue_line_columns(px, W, y_lo, y_hi):
-    """Median y of the blue line per column, inside [y_lo, y_hi]."""
-    cols = {}
-    for x in range(int(W * 0.13), W):
-        ys = [y for y in range(y_lo, y_hi + 1) if _is_blue(*px[x, y])]
-        if ys:
-            cols[x] = statistics.median(ys)
-    return cols
-
-
-def _orange_setpoint_row(px, W, y_lo, y_hi):
-    """Pixel row of the orange ORP Set Point line at the right edge of the plot.
-
-    The line is a step function: changing the set point draws a vertical jump
-    and the chart keeps the whole day, so the *current* value is the segment at
-    the latest x, not an average over the day. Columns whose orange pixels span
-    more than a few rows are the vertical jump strokes themselves and are
-    skipped; the line is dashed, so several trailing columns are pooled."""
-    cols = {}
-    for x in range(int(W * 0.13), W):
-        ys = [y for y in range(y_lo, y_hi + 1) if _is_orange(*px[x, y])]
-        if ys and max(ys) - min(ys) <= 3:
-            cols[x] = statistics.median(ys)
-    if not cols:
-        return None
-    last = max(cols)
-    return statistics.median([y for x, y in cols.items() if x >= last - 15])
-
-
-def _orange_setpoint(px, W, y_lo, y_hi, value_fn):
-    """Read the current ORP Set Point off the orange line. Snapped to the
-    nearest 10: the controller's set point is entered in 10 mV steps, while the
-    pixel->value calibration is only good to a few mV."""
-    row = _orange_setpoint_row(px, W, y_lo, y_hi)
-    return int(round(value_fn(row) / 10.0) * 10) if row is not None else None
-
-
 def orp_from_pixels(png_bytes, cfg):
+    """Latest ORP off the chart, as (value, meta).
+
+    Positions are measured in gridlines (fractional), anchored on the set point
+    from Chemistry.aspx: ORP = set point - (gridlines below it) * step. Without
+    that set point the OCR'd top label anchors gridline 0, then the configured
+    orp_setpoint anchors the orange line."""
     if not HAVE_PIL:
         return None, {"error": "Pillow not installed"}
     im = Image.open(io.BytesIO(png_bytes)).convert("RGB")
     W, H = im.size
     px = im.load()
 
-    # PRIMARY calibration: OCR the y-axis labels (scale-independent).
-    value, meta = _ocr_axis_value_fn(im, cfg)
-    if value is not None:
-        # bound the search to the plot area (label y-extent) so the bottom
-        # legend swatch isn't mistaken for the latest data point
-        y_lo, y_hi = int(meta["y_lo"]) - 4, int(meta["y_hi"]) + 4
-        cols = _blue_line_columns(px, W, y_lo, y_hi)
-        if not cols:
-            return None, dict(meta, error="no blue line pixels found")
-        sp = _orange_setpoint(px, W, y_lo, y_hi, value)
-        if sp is not None:
-            meta["setpoint"] = sp     # dynamic: read off the chart, not config
-        meta.pop("y_lo", None); meta.pop("y_hi", None)
-        return round(value(cols[max(cols)])), meta
+    grid = _gridlines(px, W, H)
+    if grid is None:
+        return None, {"error": "could not detect gridlines"}
+    y0, s, k_last = grid
+    # The x-axis replaces the lowest gridline, one step below the last grey one.
+    y_lo, y_hi = int(y0) - 1, min(H - 1, int(y0 + s * (k_last + 1)) + 1)
 
-    # FALLBACK calibration: gridline spacing + a known anchor (setpoint/axis_top).
-    ocr_note = meta
-    # horizontal gridlines (rows that are mostly gray across the plot)
-    rows = []
-    for y in range(H):
-        c = sum(1 for x in range(int(W * 0.15), int(W * 0.9)) if _is_grid(*px[x, y]))
-        if c > (W * 0.5):
-            rows.append(y)
-    collapsed = []
-    for y in rows:
-        if not collapsed or y - collapsed[-1] > 3:
-            collapsed.append(y)
-    # drop the chart's outer frame lines (top/bottom border), keep interior grid
-    collapsed = [y for y in collapsed if 8 <= y <= H - 8]
-    if len(collapsed) < 2:
-        return None, {"error": "could not detect gridlines", "rows": collapsed}
-    # unit spacing = smallest gap between adjacent gridlines (a doubled gap means
-    # one line was obscured, e.g. by the setpoint line, so use the minimum)
-    spacing = min(d for d in (b - a for a, b in zip(collapsed, collapsed[1:])) if d >= 8)
-    px_per_unit = spacing / float(cfg["orp_units_per_gridline"])
-    top_y, bot_y = collapsed[0], collapsed[-1]
-    # search a little below the last gridline (line can dip lower) but stay well
-    # above the bottom legend swatch
-    search_bot = min(bot_y + int(spacing), int(H * 0.85))
+    def index(row):
+        return (row - y0) / s
 
-    # calibration anchor: prefer the orange setpoint line at a known value;
-    # otherwise anchor the top gridline to orp_axis_top.
-    anchor_y = anchor_val = None
-    setpoint = cfg.get("_orp_setpoint")
-    if setpoint is not None:
-        oy = _orange_setpoint_row(px, W, top_y, search_bot)
-        if oy is not None:
-            anchor_y, anchor_val = oy, float(setpoint)
-    if anchor_y is None:
-        top_v = cfg.get("orp_axis_top")
-        if top_v is None:
-            return None, {"error": "no calibration (need setpoint on page or "
-                                    "orp_axis_top in config)"}
-        anchor_y, anchor_val = top_y, float(top_v)
+    blue = {x: v for x, v in _line_rows(px, W, y_lo, y_hi, _blue_weight).items()
+            if v[1] >= 0.5}
+    if not blue:
+        return None, {"error": "no blue line pixels found"}
+    f_orp = index(statistics.median(blue[x][0] for x in sorted(blue)[-3:]))
 
-    def value(y):
-        return anchor_val + (anchor_y - y) / px_per_unit
+    # The set point line is a step function; the current value is at the right.
+    orange = _line_rows(px, W, y_lo, y_hi, _orange_weight, max_span=max(4, s))
+    f_sp = (index(statistics.median(orange[x][0] for x in sorted(orange)[-12:]))
+            if orange else None)
 
-    # rightmost blue column inside the plot = latest reading
-    cols = _blue_line_columns(px, W, top_y - 2, search_bot)
-    if not cols:
-        return None, {"error": "no blue line pixels found", **ocr_note}
-    last_x = max(cols)
-    return round(value(cols[last_x])), {
-        "source": "gridline_fallback", "ocr": ocr_note.get("ocr"),
-        "spacing": spacing, "px_per_unit": round(px_per_unit, 3),
-        "anchor_y": anchor_y, "anchor_val": anchor_val,
-    }
+    top_label = _ocr_top_label(im, y0, cfg)
+    meta = {"px_per_gridline": round(s, 3)}
+    if top_label is not None:
+        meta["top_label"] = top_label
+
+    anchor = None
+    if f_sp is not None:
+        if cfg.get("_orp_setpoint") is not None:
+            anchor = ("setpoint_gridlines", cfg["_orp_setpoint"])
+        elif top_label is None and cfg.get("orp_setpoint") is not None:
+            anchor = ("config_setpoint", cfg["orp_setpoint"])
+
+    if anchor is not None:
+        source, sp = anchor
+        step, how = _units_per_gridline(sp, f_sp, k_last, top_label, cfg)
+        top = sp + f_sp * step
+    elif top_label is not None:
+        source, top = "top_label", top_label
+        step, how = int(cfg["orp_units_per_gridline"]), "config"
+        if f_sp is not None:
+            meta["setpoint"] = int(round((top - f_sp * step) / 5.0) * 5)
+    else:
+        return None, dict(meta, error="no calibration anchor (no set point "
+                                      "line, set point or readable top label)")
+
+    meta.update(source=source, units_per_gridline=step, step_source=how,
+                top=round(top, 1))
+    return int(round(top - f_orp * step)), meta
 
 
 # --------------------------------------------------------------------------- #
@@ -509,9 +497,7 @@ def scrape_once(cfg, debug=False):
         chem_error = str(e)
 
     setpoint = to_number(chem.get("orp_setpoint"), int)
-    # The set point is also the anchor the gridline fallback calibrates against,
-    # so feed it the measured one rather than the configured guess.
-    cfg["_orp_setpoint"] = setpoint or cfg.get("orp_setpoint") or cfg.get("orp_axis_top")
+    cfg["_orp_setpoint"] = setpoint
 
     orp = None
     if png is not None:
